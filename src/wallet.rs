@@ -2,19 +2,20 @@ use crate::{
     actions::{Action, CompositeScorer, CompositeStrategy, WalletView},
     blocks::BroadcastSetId,
     bulletin_board::BulletinBoardId,
+    cospend::{generate_candidates, UtxoWithMetadata},
     message::{MessageId, MessageType},
     script_type::ScriptType,
     tx_contruction::{
         MultiPartyPayjoinSession, SentBulletinBoardId, SentInputs, SentOutputs, SentReadyToSign,
         TxConstructionState,
     },
-    Simulation, TimeStep,
+    CoinSelectionStrategy, Simulation, TimeStep,
 };
 use bdk_coin_select::{
     metrics::LowestFee, Candidate, ChangePolicy, CoinSelector, Drain, DrainWeights, Target,
     TargetFee, TargetOutputs, TR_DUST_RELAY_MIN_VALUE,
 };
-use bitcoin::{transaction::predict_weight, transaction::InputWeightPrediction, Amount};
+use bitcoin::{transaction::InputWeightPrediction, Amount};
 use im::{HashMap, OrdSet, Vector};
 use log::{info, warn};
 
@@ -52,6 +53,9 @@ define_entity_info!(Wallet, {
         pub(crate) handled_payment_obligations: OrdSet<PaymentObligationId>,
         /// Set of multi-party payjoin sessions that this wallet is participating in
         pub(crate) active_multi_party_payjoins: HashMap<BulletinBoardId, MultiPartyPayjoinSession>,
+        /// UTXOs registered in the order book by this wallet
+        // TODO: this should be moved to wallet data
+        pub(crate) registered_inputs: OrdSet<Outpoint>,
     }
 );
 
@@ -79,10 +83,18 @@ impl<'a> WalletHandle<'a> {
         &self,
         target: Target,
         long_term_feerate: bitcoin::FeeRate,
+        select_all: bool,
+        required_inputs: Option<&[Outpoint]>,
     ) -> (impl Iterator<Item = OutputHandle<'a>>, Drain) {
         // TODO change
         // TODO group by address
-        let utxos: Vec<OutputHandle<'a>> = self.unspent_coins().collect();
+        let utxos: Vec<OutputHandle<'a>> = match required_inputs {
+            Some(required) => self
+                .unspent_coins()
+                .filter(|o| required.contains(&o.outpoint()))
+                .collect(),
+            None => self.unspent_coins().collect(),
+        };
 
         let candidates: Vec<Candidate> = utxos
             .iter()
@@ -95,6 +107,9 @@ impl<'a> WalletHandle<'a> {
             .collect();
 
         let mut coin_selector = CoinSelector::new(&candidates);
+        if select_all {
+            coin_selector.select_all();
+        }
         let drain_weights = DrainWeights::default();
 
         let dust_limit = TR_DUST_RELAY_MIN_VALUE;
@@ -186,6 +201,8 @@ impl<'a> WalletHandleMut<'a> {
         &mut self,
         payment_obligation_ids: &[PaymentObligationId],
         change_addr: &AddressId,
+        select_all: bool,
+        required_inputs: Option<&[Outpoint]>,
     ) -> TxData {
         let mut amount_and_destination = vec![];
         for payment_obligation_id in payment_obligation_ids.iter() {
@@ -222,7 +239,9 @@ impl<'a> WalletHandleMut<'a> {
         };
         let long_term_feerate = bitcoin::FeeRate::from_sat_per_vb(10).expect("valid fee rate");
 
-        let (selected_coins, drain) = self.handle().select_coins(target, long_term_feerate);
+        let (selected_coins, drain) =
+            self.handle()
+                .select_coins(target, long_term_feerate, select_all, required_inputs);
         let mut tx = TxData::default();
         let mut outputs = vec![];
         for (amount, address_id) in amount_and_destination.iter() {
@@ -244,38 +263,6 @@ impl<'a> WalletHandleMut<'a> {
         tx
     }
 
-    fn create_multi_party_payjoin_session(&mut self, po_ids: &[PaymentObligationId]) {
-        if self.id.0 != 0 {
-            return; // TODO For now the first wallet is the leader
-        }
-        // First we create the bulletin board
-        let bulletin_board_id = self.sim.create_bulletin_board();
-        // Then we invite all members to join
-        for po_id in po_ids.iter() {
-            let recv = po_id.with(self.sim).data().to;
-            self.sim.broadcast_message(
-                recv,
-                self.id,
-                MessageType::InitiateMultiPartyPayjoin(bulletin_board_id),
-            );
-        }
-        let change_addr = self.new_address();
-        let tx_template = self.construct_transaction_template(po_ids, &change_addr);
-        let session = SentBulletinBoardId::new(self.sim, bulletin_board_id, tx_template.clone());
-
-        session.send_inputs();
-        info!("Sent inputs for multi party payjoin session");
-
-        let session = MultiPartyPayjoinSession {
-            payment_obligation_ids: po_ids.to_owned(),
-            tx_template,
-            state: TxConstructionState::SentInputs,
-        };
-        self.info_mut()
-            .active_multi_party_payjoins
-            .insert(bulletin_board_id, session);
-    }
-
     fn participate_in_multi_party_payjoin(&mut self, bulletin_board_id: &BulletinBoardId) {
         let session = self
             .info()
@@ -291,13 +278,17 @@ impl<'a> WalletHandleMut<'a> {
         );
         match state {
             TxConstructionState::SentBulletinBoardId => {
+                let inputs = session.inputs.clone();
+                let mut updated_session = session.clone();
                 let t = SentBulletinBoardId::new(
                     self.sim,
                     *bulletin_board_id,
-                    session.tx_template.clone(),
+                    TxData {
+                        inputs,
+                        outputs: vec![],
+                    },
                 );
                 t.send_inputs();
-                let mut updated_session = session.clone();
                 updated_session.state = TxConstructionState::SentInputs;
                 self.info_mut()
                     .active_multi_party_payjoins
@@ -308,10 +299,34 @@ impl<'a> WalletHandleMut<'a> {
                 );
             }
             TxConstructionState::SentInputs => {
-                let t = SentInputs::new(self.sim, *bulletin_board_id, session.tx_template.clone());
+                // Taker only: non-initiator sessions wait for ContributeOutputsToSession action
+                let inputs = session.inputs.clone();
+                let po_ids = session.payment_obligation_ids.clone();
+                let input_outpoints: Vec<Outpoint> = inputs.iter().map(|i| i.outpoint).collect();
+                let required = if input_outpoints.is_empty() {
+                    None
+                } else {
+                    Some(input_outpoints.as_slice())
+                };
+                let change_addr = self.new_address();
+                let full_template =
+                    self.construct_transaction_template(&po_ids, &change_addr, false, required);
+                let t = SentInputs::new(
+                    self.sim,
+                    *bulletin_board_id,
+                    TxData {
+                        inputs,
+                        outputs: full_template.outputs,
+                    },
+                );
                 let res = t.have_enough_inputs();
                 if res.is_some() {
-                    let mut updated_session = session.clone();
+                    let mut updated_session = self
+                        .info()
+                        .active_multi_party_payjoins
+                        .get(bulletin_board_id)
+                        .unwrap()
+                        .clone();
                     updated_session.state = TxConstructionState::SentOutputs;
                     self.info_mut()
                         .active_multi_party_payjoins
@@ -323,7 +338,16 @@ impl<'a> WalletHandleMut<'a> {
                 }
             }
             TxConstructionState::SentOutputs => {
-                let t = SentOutputs::new(self.sim, *bulletin_board_id, session.tx_template.clone());
+                let inputs = session.inputs.clone();
+                let mut updated_session = session.clone();
+                let t = SentOutputs::new(
+                    self.sim,
+                    *bulletin_board_id,
+                    TxData {
+                        inputs,
+                        outputs: vec![],
+                    },
+                );
                 let res = t.have_enough_outputs();
                 if res.is_some() {
                     let mut updated_session = session.clone();
@@ -341,20 +365,25 @@ impl<'a> WalletHandleMut<'a> {
                 let t = SentReadyToSign::new(self.sim, *bulletin_board_id);
                 let res = t.have_enough_ready_to_sign();
                 if let Some(tx) = res {
-                    // TODO: only the leader should broadcast the tx right now
-                    if self.id.0 != 0 {
+                    if !session.is_initiator {
+                        let mut updated_session = session.clone();
+                        updated_session.state = TxConstructionState::Success(None);
+
+                        // TODO: update latest wallet info index in wallet data
+                        self.info_mut()
+                            .active_multi_party_payjoins
+                            .insert(*bulletin_board_id, updated_session);
                         return;
                     }
-                    println!("tx: {:?}", tx);
                     let tx_id = self.spend_tx(tx);
-                    log::info!(
-                        "Multi party payjoin session successful with bulletin board id: {:?}",
-                        bulletin_board_id
-                    );
                     self.broadcast(std::iter::once(tx_id));
-                    // Update session state to success
+                    let po_ids = session.payment_obligation_ids.clone();
+                    self.info_mut()
+                        .txid_to_payment_obligation_ids
+                        .insert(tx_id, po_ids);
+                    // TODO: update latest wallet info index in wallet data
                     let mut updated_session = session.clone();
-                    updated_session.state = TxConstructionState::Success(tx_id);
+                    updated_session.state = TxConstructionState::Success(Some(tx_id));
                     self.info_mut()
                         .active_multi_party_payjoins
                         .insert(*bulletin_board_id, updated_session);
@@ -387,6 +416,7 @@ impl<'a> WalletHandleMut<'a> {
                 MessageType::InitiateMultiPartyPayjoin(bulletin_board_id) => {
                     Some((*bulletin_board_id, message.id))
                 }
+                MessageType::RegisterWalletInput(_) => None,
             })
             .collect::<Vec<_>>();
         // Already active multi party payjoin sessions
@@ -410,54 +440,188 @@ impl<'a> WalletHandleMut<'a> {
             .filter(|po| po.with(self.sim).data().reveal_time <= self.sim.current_timestep)
             .map(|po| po.with(self.sim).data().clone())
             .collect::<Vec<_>>();
+
+        let utxos = self
+            .handle()
+            .unspent_coins()
+            .map(|o| UtxoWithMetadata {
+                outpoint: o.outpoint(),
+                amount: o.data().amount,
+                owner: self.id,
+            })
+            .collect::<Vec<_>>();
+        let registered_inputs = self
+            .info()
+            .registered_inputs
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+
         WalletView::new(
             payment_obligations,
             new_multi_party_payjoins,
             active_mp_pj_sessions,
-            self.sim.current_timestep,
-            self.id,
+            utxos,
+            registered_inputs,
         )
+    }
+
+    // TODO: this should take input the list of order book entries
+    // TODO: at this point we are not concerned with what po's are handled just what inputs are being spent and which order book utxos we prefer.
+    // That should be the input to this method
+    pub(crate) fn create_cospend_proposal(&'a mut self, po_ids: &[PaymentObligationId]) {
+        // TODO: change should be decomposed.
+        let change_addr = self.new_address();
+        // TODO: should you try to construct with other utxos than the ones bnb picks out?
+        let tx_template = self.construct_transaction_template(po_ids, &change_addr, false, None);
+        let orderbook_utxos = self.sim.get_orderbook_utxos();
+        // TODO: currently we pick all order book utxos,
+        let candidates = generate_candidates(
+            &orderbook_utxos,
+            &tx_template
+                .inputs
+                .iter()
+                .map(|input| input.outpoint.with(self.sim))
+                .map(|input| UtxoWithMetadata {
+                    outpoint: input.outpoint,
+                    amount: input.data().amount,
+                    owner: self.id,
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        // If no candidates, fall back to a plain batch spend
+        if candidates.is_empty() {
+            self.handle_payment_obligations(po_ids, false);
+            return;
+        }
+
+        // Collect unique maker wallet IDs from the best candidate
+        // TODO: Why must this be unique?
+        let maker_ids: Vec<WalletId> = candidates
+            .iter()
+            .map(|e| e.owner)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        // Create a multi-party payjoin session with the selected makers
+        let bulletin_board_id = self.sim.create_bulletin_board();
+
+        // Invite each maker to join the session
+        for maker_id in &maker_ids {
+            self.sim.broadcast_message(
+                *maker_id,
+                self.id,
+                MessageType::InitiateMultiPartyPayjoin(bulletin_board_id),
+            );
+        }
+
+        // Send taker's inputs to the bulletin board
+        let session = SentBulletinBoardId::new(self.sim, bulletin_board_id, tx_template.clone());
+        session.send_inputs();
+        info!("Sent inputs for cospend session");
+
+        // Track the session
+        let session = MultiPartyPayjoinSession {
+            payment_obligation_ids: po_ids.to_owned(),
+            inputs: tx_template.inputs,
+            state: TxConstructionState::SentInputs,
+            is_initiator: true,
+        };
+        self.info_mut()
+            .active_multi_party_payjoins
+            .insert(bulletin_board_id, session);
+    }
+
+    fn register_input(&mut self, outpoint: &Outpoint) {
+        if self.info().registered_inputs.contains(outpoint) {
+            return;
+        }
+        self.info_mut().registered_inputs.insert(*outpoint);
+        info!(
+            "Wallet {:?} registered input {:?} in order book",
+            self.id, outpoint
+        );
     }
 
     pub(crate) fn do_action(&'a mut self, action: &Action) {
         match action {
             Action::Wait => {}
-            Action::UnilateralSpend(po) => {
-                self.handle_payment_obligations(&[*po]);
+            // TODO: the next 3 actions can be folded into one spend action, param'd off # of po's and coin selection strategy. All of them are unilateral
+            Action::UnilateralPayments(po_ids, coin_selection_strategy) => {
+                self.handle_payment_obligations(
+                    po_ids,
+                    matches!(coin_selection_strategy, CoinSelectionStrategy::SpendAll),
+                );
             }
-            Action::BatchSpend(po_ids) => {
-                self.handle_payment_obligations(po_ids);
-            }
-            Action::ConsolidateSelf(payment_obligation_id) => {
-                self.consolidate_self(payment_obligation_id);
-            }
-            Action::InitiateMultiPartyPayjoin(po_ids) => {
-                self.create_multi_party_payjoin_session(po_ids);
-            }
-            Action::ParticipateMultiPartyPayjoin((
-                message_id,
-                bulletin_board_id,
-                payment_obligation_id,
-            )) => {
-                // Create new session -- assuming this doesnt exist already
-                let change_addr = self.new_address();
-                let tx_template =
-                    self.construct_transaction_template(&[*payment_obligation_id], &change_addr);
+            Action::AcceptCospendProposal((message_id, bulletin_board_id)) => {
+                // Commit to inputs only. outputs (and PO selection) deferred to ContributeOutputsToSession
+                let registered_input = self
+                    .info()
+                    .registered_inputs
+                    .iter()
+                    .find(|op| self.info().confirmed_utxos.contains(op))
+                    .copied();
                 self.info_mut().active_multi_party_payjoins.insert(
                     *bulletin_board_id,
                     MultiPartyPayjoinSession {
-                        payment_obligation_ids: vec![*payment_obligation_id],
-                        tx_template,
-                        // TODO: better state for someone who has not started the session yet
+                        payment_obligation_ids: vec![],
+                        inputs: registered_input
+                            .map(|op| vec![Input { outpoint: op }])
+                            .unwrap_or_default(),
                         state: TxConstructionState::SentBulletinBoardId,
+                        is_initiator: false,
                     },
                 );
-                // Mark message as processed
                 self.data_mut().messages_processed.insert(*message_id);
                 self.participate_in_multi_party_payjoin(bulletin_board_id);
             }
-            Action::ContinueParticipateMultiPartyPayjoin(bulletin_board_id) => {
+            Action::ContributeOutputsToSession(bulletin_board_id, po_ids) => {
+                let session_inputs = self
+                    .info()
+                    .active_multi_party_payjoins
+                    .get(bulletin_board_id)
+                    .unwrap()
+                    .inputs
+                    .clone();
+                let input_outpoints: Vec<Outpoint> =
+                    session_inputs.iter().map(|i| i.outpoint).collect();
+                let required = if input_outpoints.is_empty() {
+                    None
+                } else {
+                    Some(input_outpoints.as_slice())
+                };
+                let change_addr = self.new_address();
+                let full_template =
+                    self.construct_transaction_template(po_ids, &change_addr, false, required);
+                let t = SentInputs::new(
+                    self.sim,
+                    *bulletin_board_id,
+                    TxData {
+                        inputs: session_inputs,
+                        outputs: full_template.outputs,
+                    },
+                );
+                let res = t.have_enough_inputs();
+                if res.is_some() {
+                    let session = self
+                        .info_mut()
+                        .active_multi_party_payjoins
+                        .get_mut(bulletin_board_id)
+                        .unwrap();
+                    session.payment_obligation_ids = po_ids.clone();
+                    session.state = TxConstructionState::SentOutputs;
+                }
+            }
+            Action::ContinueParticipateInCospend(bulletin_board_id) => {
                 self.participate_in_multi_party_payjoin(bulletin_board_id);
+            }
+            Action::CreateCospendProposal(po_ids) => {
+                self.create_cospend_proposal(po_ids);
+            }
+            Action::RegisterInput(outpoint) => {
+                self.register_input(outpoint);
             }
         }
     }
@@ -465,12 +629,23 @@ impl<'a> WalletHandleMut<'a> {
     pub(crate) fn wake_up(&'a mut self) {
         let scorer = &self.data().scorer;
         let wallet_view = self.wallet_view();
+        // Clone strategies to allow passing &self to enumerate_candidate_actions
+        // without conflicting with the borrow on strategies.strategies
+        let strategies = self.data().strategies.clone();
         let mut all_actions = Vec::new();
-        for strategy in self.data().strategies.strategies.iter() {
-            all_actions.extend(strategy.enumerate_candidate_actions(&wallet_view));
+        for strategy in strategies.strategies.iter() {
+            all_actions.extend(strategy.enumerate_candidate_actions(&wallet_view, self));
         }
 
-        let action = all_actions
+        let mut other_actions = Vec::new();
+        for action in all_actions {
+            match action {
+                Action::RegisterInput(outpoint) => self.register_input(&outpoint),
+                other => other_actions.push(other),
+            }
+        }
+
+        let action = other_actions
             .into_iter()
             .min_by_key(|action| scorer.action_cost(action, self))
             .unwrap_or(Action::Wait);
@@ -478,84 +653,23 @@ impl<'a> WalletHandleMut<'a> {
         self.do_action(&action);
     }
 
-    fn handle_payment_obligations(&'a mut self, payment_obligation_ids: &[PaymentObligationId]) {
+    fn handle_payment_obligations(
+        &'a mut self,
+        payment_obligation_ids: &[PaymentObligationId],
+        select_all_utxos: bool,
+    ) {
         let change_addr = self.new_address();
-        let tx_template = self.construct_transaction_template(payment_obligation_ids, &change_addr);
+        let tx_template = self.construct_transaction_template(
+            payment_obligation_ids,
+            &change_addr,
+            select_all_utxos,
+            None,
+        );
         let tx_id = self.spend_tx(tx_template);
         self.info_mut()
             .txid_to_payment_obligation_ids
             .insert(tx_id, payment_obligation_ids.to_vec());
         self.broadcast(vec![tx_id]);
-    }
-
-    fn consolidate_self(&'a mut self, payment_obligation_id: &PaymentObligationId) {
-        let outpoints = self
-            .handle()
-            .unspent_coins()
-            .map(|o| o.outpoint())
-            .collect::<Vec<_>>();
-
-        if outpoints.len() <= 1 {
-            return;
-        }
-
-        let payment_obligation = payment_obligation_id.with(self.sim).data().clone();
-        let total_input: Amount = outpoints
-            .iter()
-            .map(|outpoint| OutputHandle::new(self.sim, *outpoint).data().amount)
-            .sum();
-
-        let payment_output_script_len = payment_obligation
-            .to
-            .with(self.sim)
-            .data()
-            .script_type
-            .output_script_len();
-        let change_output_script_len = self.data().script_type.output_script_len();
-        let weight = predict_weight(
-            outpoints.iter().map(|outpoint| {
-                InputWeightPrediction::from(OutputHandle::new(self.sim, *outpoint))
-            }),
-            [payment_output_script_len, change_output_script_len],
-        );
-        let fee_rate_sat_per_vb = 1u64;
-        let vbytes = (weight.to_wu() + 3) / 4;
-        let fee_sat = vbytes.saturating_mul(fee_rate_sat_per_vb);
-
-        if total_input.to_sat() <= payment_obligation.amount.to_sat() + fee_sat {
-            return;
-        }
-
-        let change_value = total_input.to_sat() - payment_obligation.amount.to_sat() - fee_sat;
-        if change_value < TR_DUST_RELAY_MIN_VALUE {
-            return;
-        }
-
-        let destination = self.new_address();
-        let payment_address = payment_obligation.to.with_mut(self.sim).new_address();
-        let mut tx = TxData::default();
-        tx.inputs = outpoints
-            .iter()
-            .map(|outpoint| Input {
-                outpoint: *outpoint,
-            })
-            .collect();
-        tx.outputs = vec![
-            Output {
-                amount: payment_obligation.amount,
-                address_id: payment_address,
-            },
-            Output {
-                amount: Amount::from_sat(change_value),
-                address_id: destination,
-            },
-        ];
-
-        let tx_id = self.spend_tx(tx);
-        self.info_mut()
-            .txid_to_payment_obligation_ids
-            .insert(tx_id, vec![*payment_obligation_id]);
-        self.broadcast(std::iter::once(tx_id));
     }
 
     // TODO: refactor this? Do we event need this?

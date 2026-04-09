@@ -15,6 +15,7 @@ use serde::Serialize;
 use crate::bulletin_board::BroadcastMessageType;
 use crate::bulletin_board::BulletinBoardData;
 use crate::bulletin_board::BulletinBoardId;
+use crate::cospend::UtxoWithMetadata;
 use crate::message::MessageType;
 use crate::tx_contruction::MultiPartyPayjoinSession;
 use crate::{
@@ -40,6 +41,7 @@ mod actions;
 mod blocks;
 mod bulletin_board;
 pub mod config;
+mod cospend;
 mod economic_graph;
 mod graphviz;
 mod message;
@@ -65,6 +67,7 @@ impl PrngFactory {
 // TODO use bitcoin::transaction::predict_weight(inputs: IntoIter<InputWeightPrediction>, output_lengths: IntoIter<u64>)
 
 // all have RBF and non-RBF variants?
+#[derive(Debug)]
 enum CoinSelectionStrategy {
     FIFO,
     SpendAll,
@@ -522,6 +525,7 @@ impl<'a> Simulation {
             handled_payment_obligations: OrdSet::<PaymentObligationId>::default(),
             active_multi_party_payjoins:
                 im::HashMap::<BulletinBoardId, MultiPartyPayjoinSession>::default(),
+            registered_inputs: OrdSet::<Outpoint>::default(),
         });
 
         let id = WalletId(self.wallet_data.len());
@@ -588,6 +592,24 @@ impl<'a> Simulation {
         // TODO BroadcastSetHandle
         let bx_id = BroadcastSetId(self.broadcast_set_data.len() - 1);
         bx_id.with_mut(self).broadcast(txs)
+    }
+
+    fn get_orderbook_utxos(&'a self) -> Vec<UtxoWithMetadata> {
+        self.wallet_data
+            .iter()
+            .flat_map(|wallet| {
+                let info = &self.wallet_info[wallet.last_wallet_info_id.0];
+                info.registered_inputs
+                    .iter()
+                    .filter(|outpoint| info.confirmed_utxos.contains(outpoint))
+                    .map(|outpoint| UtxoWithMetadata {
+                        outpoint: *outpoint,
+                        amount: outpoint.with(self).data().amount,
+                        owner: wallet.id,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     // FIXME debug only code?
@@ -1093,7 +1115,10 @@ mod tests {
             .with_mut(&mut sim)
             .new_tx(|tx, sim| {
                 // TODO use select_coins
-                let (inputs, drain) = alice.with(&sim).select_coins(target, long_term_feerate);
+                let (inputs, drain) =
+                    alice
+                        .with(&sim)
+                        .select_coins(target, long_term_feerate, false, None);
 
                 tx.inputs = inputs
                     .map(|o| Input {
